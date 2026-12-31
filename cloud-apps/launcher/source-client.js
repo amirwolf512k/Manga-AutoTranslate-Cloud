@@ -1,0 +1,299 @@
+// Shared by the browser and the local Cloud controller. Only metadata is
+// requested here. Chapter images are fetched by the translation backend.
+async function sourceMetadata(req, catalog, read) {
+  const fail=()=>{throw Error('ارتباط با منبع برقرار نشد.')};
+  const {op,source,adult}=req;
+  if(op==='catalog')return {sources:catalog.filter(r=>adult||r[4]!=='NSFW')};
+  const row=catalog.find(r=>r[3]===source);
+  if(!row||(!adult&&row[4]==='NSFW')||!['browse','chapters','brief','cover'].includes(op))fail();
+  const base=new URL(row[1]),host=base.hostname.replace(/^www\./,'');
+  const page=Math.min(500,Math.max(1,parseInt(req.page,10)||1)), q=String(req.q||'').slice(0,150);
+  const genre=String(req.genre||''),latest=!!req.latest,lang=row[2];
+  const allowed=u=>u.protocol==='https:'&&!u.port&&!u.username&&!u.password;
+  function link(raw,cover=false){
+    if(!raw)return '';
+    try{
+      const u=new URL(raw,base);
+      if(u.protocol==='http:')u.protocol='https:';
+      if(!allowed(u)||(!cover&&u.hostname.replace(/^www\./,'')!==host))return '';
+      u.hash='';return u.href
+    }catch{return ''}
+  }
+  const series=link(req.manga_url);
+  if(op!=='browse'&&!series)fail();
+  const get=async(path,params={})=>{
+    const url=new URL(path,base);
+    if(url.protocol==='http:')url.protocol='https:';
+    if(!allowed(url)||(url.hostname.replace(/^www\./,'')!==host&&!(host==='mangadex.org'&&url.hostname==='api.mangadex.org')))fail();
+    for(const [key,v] of Object.entries(params))for(const value of [].concat(v)){
+      if(value!=null&&value!=='')url.searchParams.append(key,value);
+    }
+    return read(url.href,row[3]);
+  };
+  const json=async(path,params)=>JSON.parse(await get(path,params));
+  const cards=[],chapters=[],seen=new Set();
+  const date=v=>Number(v)>0?Number(v)*(Number(v)<1e11?1000:1):Date.parse(v)||0;
+  function card(raw,title,cover,last=null,nsfw=false){
+    const url=link(raw);
+    if(!url||!title||seen.has(url)||nsfw&&!adult||cards.length>=100)return;
+    seen.add(url);cards.push({url,title:String(title).trim().replace(/^(.{4,})\s+\1$/,'$1').slice(0,220),cover:link(cover,true),last,adult:nsfw})
+  }
+  function chapter(raw,num,title,uploaded,locked=false){
+    const url=link(raw);
+    if(!url||seen.has(url))return;
+    const n=num!=null&&String(num).trim()!==''&&Number.isFinite(+num)?+num:null;
+    seen.add(url);chapters.push({url,number:n,name:String(title||(n==null?'Chapter':'Chapter '+n)).slice(0,240),uploaded:date(uploaded),locked:!!locked});
+  }
+  async function assignIds(list){
+    await Promise.all(list.map(async x=>{
+      const text=(op==='browse'?source+'|':'')+x.url;
+      const bytes=new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text)));
+      x.id=bytes.slice(0,6).reduce((n,b)=>n*256+b,0)%2000000000+1;
+    }))
+  }
+  let more=false,coverURL='';
+  if(host==='mangadex.org'){
+    const api='https://api.mangadex.org/',ratings=adult?['safe','suggestive','erotica','pornographic']:['safe','suggestive'];
+    const translated=lang==='all'?null:lang;
+    const image=m=>{
+      const f=m.relationships?.find(x=>x.type==='cover_art')?.attributes?.fileName;
+      return f?('https://uploads.mangadex.org/covers/'+m.id+'/'+f+'.256.jpg'):'';
+    };
+    if(op==='browse'){
+      const params={limit:24,offset:(page-1)*24,'includes[]':'cover_art','contentRating[]':ratings,'availableTranslatedLanguage[]':translated,hasAvailableChapters:'true',title:q};
+      params[latest?'order[latestUploadedChapter]':q?'order[relevance]':'order[followedCount]']='desc';
+      if(genre){
+        const tags=await json(api+'manga/tag');
+        const tag=tags.data.find(t=>t.attributes.name.en.toLowerCase().replace(/ /g,'-')===genre);
+        if(!tag)return {genreUnsupported:true,cards:[]};
+        params['includedTags[]']=tag.id;
+      }
+      const d=await json(api+'manga',params);
+      more=d.total>params.offset+24;
+      for(const m of d.data){
+        const a=m.attributes,t=a.title||{};
+        card('/title/'+m.id,t[lang]||t.en||Object.values(t)[0],image(m),a.lastChapter?{number:Number(a.lastChapter)||null,uploaded:date(a.updatedAt)}:null,['erotica','pornographic'].includes(a.contentRating));
+      }
+    }else{
+      const id=new URL(series).pathname.match(/^\/title\/([a-f0-9-]{36})/i)?.[1];if(!id)fail();
+      if(op==='cover')return {cover:image((await json(api+'manga/'+id,{'includes[]':'cover_art'})).data)};
+      for(let offset=0;offset<10000;){
+        const d=await json(api+'manga/'+id+'/feed',{limit:op==='brief'?10:500,offset,'translatedLanguage[]':translated,'order[chapter]':'desc','contentRating[]':ratings,includeExternalUrl:0,includeFuturePublishAt:0});
+        for(const c of d.data){
+          const a=c.attributes;
+          if(a.externalUrl||a.pages===0)continue;
+          chapter('/chapter/'+c.id,a.chapter,['Chapter '+(a.chapter||''),a.title].filter(Boolean).join(' · '),a.publishAt);
+        }
+        offset+=d.data.length;
+        if((op==='brief'&&chapters.length)||!d.data.length||offset>=d.total)break;
+      }
+    }
+  }else{
+    // Inert templates never execute scripts or load images from fetched HTML.
+    const doc=html=>{const n=document.createElement('template');n.innerHTML=html;return n.content};
+    const attr=(n,k)=>n?.getAttribute(k)||'';
+    const text=n=>n?.textContent.replace(/\s+/g,' ').trim()||'';
+    const num=s=>s?.match(/(?:ch(?:apter)?|episode|ep|cap(?:itulo)?)[\s.:_-]*(\d+(?:\.\d+)?)/i)?.[1]||s?.match(/^\s*(\d+(?:\.\d+)?)\s*$/)?.[1];
+    // Adjacent spans can turn "12" and "12 hours ago" into "1212".
+    // Keep headings, timestamps and numeric chapter paths separate.
+    function chapterInfo(a){
+      if(!a)return {};
+      const href=link(attr(a,'href'));
+      const path=href?new URL(href).pathname:'';
+      const exact=path.match(/\/chapter\/(\d+(?:\.\d+)?)\/?$/i)?.[1];
+      const time=a.querySelector('time,[datetime],.chapter-release-date,.chapterdate');
+      const heading=Array.from(a.querySelectorAll('span,h2,h3,b,strong')).find(x=>!x.children.length&&/^(?:ch(?:apter)?|ep(?:isode)?)\.?\s*#?\s*\d+(?:\.\d+)?$/i.test(text(x)));
+      let label=text(heading)||text(a)||attr(a,'title');
+      let n=num(label);
+      // Some CMS paths contain opaque database IDs. Trust a numeric path
+      // only on Asura or when there is direct evidence of a joined date.
+      if(exact && (host==='asurascans.com'||host==='asuracomic.net'||(n?.startsWith(exact)&&n!==exact&&/\bago\b/i.test(label)))){
+        if(n!==exact||!heading)label='Chapter '+exact;
+        n=exact;
+      }
+      const stamp=attr(time,'datetime')||text(time)||text(a.querySelector('div:last-child > span:last-child, :scope > span:last-child'));
+      const ago=stamp.match(/^(\d+)\s+(second|minute|hour|day|week)s?\s+ago$/i);
+      const uploaded=ago?Date.now()-Number(ago[1])*({second:1,minute:60,hour:3600,day:86400,week:604800})[ago[2].toLowerCase()]*1000:time?date(stamp):0;
+      return {label,n:n??num(path),uploaded};
+    }
+    const src=n=>attr(n,'data-src')||attr(n,'data-lazy-src')||attr(n,'data-original')||attr(n,'src');
+    const comix=host==='comix.li'||host==='comix.ws';
+    function comixCard(x){
+      if(!x?.title||(!x.url&&!x.hid))return;
+      const n=x.latestChapter??x.latest_chapter;
+      card(x.url||'/title/'+x.hid+'-'+x.slug,x.title,x.poster?.medium||x.poster?.large,n?{number:Number(n.number??n)||null,uploaded:date(x.chapter_updated_at||x.chapterUpdatedAt)}:null,!!x.is_nsfw||['erotica','pornographic'].includes(x.contentRating||x.content_rating));
+    }
+    if(genre&&!['mangapill.com','weebcentral.com'].includes(host)&&!comix)return {genreUnsupported:true,cards:[]};
+    if(comix&&op!=='cover'){
+      const genres={action:6,romance:23,comedy:9,drama:11,fantasy:12,adventure:7,isekai:16,'slice-of-life':25,mystery:20,horror:15,psychological:22,'sci-fi':24};
+      const hid=series&&new URL(series).pathname.match(/^\/title\/([\w]+)/)?.[1];
+      if(genre&&!genres[genre])return {genreUnsupported:true,cards:[]};
+      if(op==='browse'||hid){
+        try{
+          for(let p=op==='browse'?page:1;;p++){
+            const params=op==='browse'?{page:p,limit:28,keyword:q,'genres_in[]':genres[genre],[latest?'order[chapter_updated_at]':'order[score]']:q?null:'desc'}:{page:p,limit:100,'order[number]':'desc'};
+            const d=(await json('/api/v1/manga'+(op==='browse'?'':'/'+hid+'/chapters'),params)).result;
+            for(const x of d.items){
+              if(op==='browse'){
+                comixCard(x);
+              }else chapter(x.url||series.replace(/\/$/,'')+'/'+x.id+'-chapter-'+x.number,x.number,x.name,x.created_at||x.createdAt,x.locked);
+            }
+            more=p<Number(d.meta?.lastPage||d.meta?.last_page||1);
+            if(op==='browse'||op==='brief'||!more||p>=50||!d.items.length)break;
+          }
+        }catch(err){if(chapters.length)throw err}
+      }
+    }
+    if(op==='browse'&&!cards.length){
+      let html;
+      if(host==='assortedscans.com')html=await get('/reader/');
+      else if(host==='asmotoon.com')html=await get('/',{q});
+      else if(host==='mgeko.cc'){
+        const d=await json('/browse-comics/data/',{page,q,sort:q?null:latest?'latest':'popular_weekly'});
+        html=d.results_html;more=page<d.num_pages;
+      }else if(host==='weebcentral.com'&&latest&&!q&&!genre)html=await get('/latest-updates/'+page);
+      else if(host==='weebcentral.com')html=await get('/search/data',{limit:24,offset:(page-1)*24,text:q,sort:latest?'Latest Updates':'Popularity',order:'Descending',display_mode:'Minimal Display',included_tag:genre});
+      else if(host==='mangapill.com')html=await get(q||genre?'/search':latest?'/chapters':'/mangas/new',{q,genre,page});
+      else if(host==='asurascans.com')html=latest&&!q&&page===1?await get('/'):await get('/browse',{page,search:q});
+      else if(comix){
+        if(genre||page>1)fail();
+        html=await get(q?'/browse':'/',{keyword:q});
+      }
+      else if(host==='mangafire.to')html=await get(q?'/search':'/',{keyword:q,page:page>1?page:null});
+      else html=await get(q?'/':page>1?'/page/'+page+'/':base.href,{s:q,post_type:q?'wp-manga':null});
+      let root=doc(html);
+      if(host==='asmotoon.com'){
+        const anchors=[...root.querySelectorAll('.ru-title a[href]'),...root.querySelectorAll('a[data-slide-card][title][href]')];
+        for(const a of anchors){
+          const box=a.closest('article')||a,title=attr(a,'title')||text(a);
+          if(!title.toLowerCase().includes(q.toLowerCase()))continue;
+          const n=num(text(box.querySelector('.ru-ch')));
+          card(attr(a,'href'),title,src(box.querySelector('img')),n?{number:+n,uploaded:date(attr(box.querySelector('time'),'datetime'))}:null);
+        }
+        const items=cards.slice((page-1)*24,page*24);
+        await assignIds(items);
+        return {cards:items,more:cards.length>page*24};
+      }
+      if(!comix&&root.querySelector('meta[name="generator"][content^="MangAdventure"],section.series .series-title a[href*="/reader/"]')){
+        if(host!=='assortedscans.com')root=doc(await get('/reader/'));
+        const works=[];
+        for(const box of root.querySelectorAll('section.series')){
+          const a=box.querySelector('.series-title a[href]'),title=text(a),url=link(attr(a,'href'));
+          if(!url||!/^\/reader\/[^/]+\/?$/.test(new URL(url).pathname)||!title.toLowerCase().includes(q.toLowerCase()))continue;
+          const ch=box.querySelector('.series-chapter a[href]'),n=num(text(ch));
+          const last=ch?{number:n==null?null:+n,uploaded:date(attr(ch.parentElement.querySelector('time'),'datetime'))}:null;
+          works.push([url,title,src(box.querySelector('img.cover')),last]);
+        }
+        if(latest)works.sort((a,b)=>(b[3]?.uploaded||0)-(a[3]?.uploaded||0));
+        for(const item of works.slice((page-1)*24,page*24))card(...item);
+        await assignIds(cards);
+        return {cards,more:works.length>page*24};
+      }
+      if(comix){
+        // Public home page hydration data. Never load or execute page scripts.
+        const initial=root.querySelector('script#initial-data[type="application/json"]');
+        if(initial){
+          const queries=JSON.parse(initial.textContent)?.queries||{};
+          for(const [key,value] of Object.entries(queries)){
+            let parts;
+            try{parts=JSON.parse(key)}catch{continue}
+            const [type,section,args]=parts;
+            if(type!=='manga')continue;
+            if(q?args?.keyword!==q:latest?args?.order?.chapter_updated_at!=='desc':section!=='top')continue;
+            for(const item of (value?.items||value?.data||value||[]))comixCard(item);
+            if(cards.length)break;
+          }
+        }
+      }
+      for(const a of root.querySelectorAll('a[href]')){
+        const href=link(attr(a,'href'));
+        if(!href||!/(?:mangas?|manhwa|manhua|series?|seri|titles?|projects?|webcomics?|comics?|webtoons?|novel|read|komik|obras?|truyen(?:-tranh)?|books?|detail)\/[^/]+/i.test(href)||/\/(chapter|episode|reader)|-chapter-\d/i.test(href))continue;
+        let box=a.closest('article,.bsx,.page-item-detail,.manga-item,.comic-card,.c-tabs-item__content,.uta,li')||a.parentElement;
+        if(host==='mangapill.com'&&latest){
+          if(!/^\/manga\/\d+\//.test(new URL(href).pathname))continue;
+          if(!box.querySelector('img')&&box.parentElement?.querySelector('a[href*="/chapters/"] img'))box=box.parentElement;
+        }
+        const img=a.querySelector('img')||box?.querySelector('img');
+        const title=attr(a,'title')||(host==='mangapill.com'?text(a):'')||text(box?.querySelector('.post-title,.comic-card__title,.tt'))||attr(img,'alt').replace(/ cover$/i,'')||text(box?.querySelector('h3,h2'))||text(a);
+        if(!title||title.length>280)continue;
+        const ch=box?.querySelector('a[href*="chapter"],.chapter,.epxs');
+        const {n,uploaded}=chapterInfo(ch);
+        card(href,title,src(img),n!=null?{number:+n,url:link(attr(ch,'href')),uploaded:uploaded||date(attr(box?.querySelector('time'),'datetime'))}:null,/\b(nsfw|adult|18\+)\b/i.test(text(box?.querySelector('.rating,.adult,.badge'))));
+      }
+      more=more||!!root.querySelector('a[rel=next],.pagination .next');
+      if(!cards.length&&!q)fail();
+    }else if(op!=='browse'&&!chapters.length){
+      let path=series;
+      if(host==='weebcentral.com'&&op!=='cover'){
+        const id=new URL(series).pathname.match(/^\/series\/([\w-]+)/)?.[1];
+        if(id)path='/series/'+id+'/full-chapter-list';
+      }
+      let root=doc(await get(path));
+      if(op==='cover')return {cover:link(attr(root.querySelector('meta[property="og:image"]'),'content')||src(root.querySelector('.summary_image img,.thumb img,img.cover')),true)};
+      if(host==='asmotoon.com'){
+        const list=root.querySelector('#chapters-list[data-series-uid][data-series-slug]');
+        if(list){
+          const d=await json('/',{_chapters_html:1,series_uid:list.dataset.seriesUid,series_slug:list.dataset.seriesSlug});
+          if(!d.success)fail();
+          root=doc(d.rows_html||'');
+        }
+      }
+      const seriesPath=new URL(series).pathname.replace(/\/$/,'');
+      const pages=new Set([1]);
+      let previousSize=-1;
+      for(;;){
+        const reader=root.querySelector('#series-chapters .chapter > a[href]');
+        for(const a of root.querySelectorAll(reader?'#series-chapters .chapter > a[href]':'a[href]')){
+          if(host==='asmotoon.com'&&a.hasAttribute('data-ch-label')){
+            const label=attr(a,'data-ch-label');
+            chapter(attr(a,'href'),num(label),label,attr(a,'data-ch-date'),attr(a,'data-ch-locked')==='1');
+            continue;
+          }
+          const href=link(attr(a,'href'));
+          if(reader){
+            if(href&&new URL(href).pathname.startsWith(seriesPath+'/')){
+              const label=text(a)||attr(a,'title');
+              const part=new URL(href).pathname.split('/').filter(Boolean).pop();
+              chapter(href,num(part)??num(label),label,attr(a.parentElement.querySelector('time'),'datetime'));
+            }
+            continue;
+          }
+          if(!href||href===series||!(/\/(chapters?|read|reader|episode)\/|[-_/]ch(?:apter)?[-_./]?\d|\/chapter-|\/episode-/i.test(href)||a.closest('.wp-manga-chapter,.chapter-list,.eplister,#chapterlist,.chapters .chapter-title-rtl,.chapters .chapter-title')))continue;
+          const target=new URL(href).pathname;
+          const family=seriesPath.match(/^\/(manga|manhwa|series|comic|comics|webtoon|title|novel)\//i)?.[0];
+          if(family&&target.startsWith(family)&&/\/(?:chapter|episode|ch)[/-]/i.test(target)&&!target.startsWith(seriesPath+'/'))continue;
+          let {n,label,uploaded}=chapterInfo(a);
+          if(a.closest('.chapters .chapter-title-rtl,.chapters .chapter-title')){
+            if(!target.startsWith(seriesPath+'/'))continue;
+            n=n??label.match(/(?:^|\s)(\d+(?:\.\d+)?)$/)?.[1];
+          }
+          chapter(href,n,label,uploaded,!!a.querySelector('.locked,[data-locked=true]'));
+        }
+        if(chapters.length===previousSize){more=true;break}
+        previousSize=chapters.length;
+        // Only follow an explicit next page of this work, never adjacent
+        // series, comments, or arbitrary query parameters.
+        const next=root.querySelector('a[rel~=next][href],.pagination a.next[href]');
+        if(!next||!chapters.length)break;
+        let u;try{u=new URL(attr(next,'href'),series)}catch{more=true;break}
+        const pageNo=Number(u.searchParams.get('page'));
+        if(u.origin!==base.origin||u.pathname.replace(/\/$/,'')!==seriesPath||u.hash||
+           !/^\?page=\d+$/.test(u.search)||pageNo!==pages.size+1||pages.has(pageNo))break;
+        if(pages.size>=25){more=true;break}
+        pages.add(pageNo);
+        try{root=doc(await get(u.href))}catch{more=true;break}
+        if(!root.querySelector('a[href]')){more=true;break}
+      }
+    }
+  }
+  if(op==='browse'){await assignIds(cards);return {cards,more}}
+  if(!chapters.length)fail();
+  chapters.sort((a,b)=>(b.number??-1)-(a.number??-1)||b.uploaded-a.uploaded);
+  if(op==='brief'){
+    const [first,last]=[chapters[0],chapters[chapters.length-1]];
+    const partial=more||chapters.length<=3&&last.number!=null&&first.number-last.number>3;
+    return {latest:first,partial};
+  }
+  await assignIds(chapters);
+  return {chapters,latest:chapters[0],partial:more};
+}
